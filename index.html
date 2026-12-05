@@ -512,7 +512,7 @@ kbd{font:600 .8125rem var(--num);background:rgba(255,255,255,.12);border-radius:
     <details class="card"><summary>受信データ（診断用）</summary><pre class="raw" id="rawMon">データなし</pre></details>
    </section>
    <section class="pane" data-pane="set" hidden>
-    <div class="card"><h3>操作の反応</h3><div class="seg" data-k="response"><button data-v="direct">遅れなし（ダイレクト）</button><button data-v="real">実機に近い</button></div><p class="note">「遅れなし」はスティックの変化をその瞬間に機体の傾き・回転・推力へ反映します。「実機に近い」は実機のようにわずかになめらかに動きます。</p></div>
+    <div class="card"><h3>操作の反応</h3><div class="seg" data-k="response"><button data-v="direct">遅れなし（ダイレクト）</button><button data-v="real">実機に近い</button></div><p class="note">「遅れなし」は反応の遅れを数十ミリ秒まで縮めつつ、急な傾きや回転はなめらかにつなぎます。「実機に近い」は実機のようにもう少しゆったり動きます。</p></div>
     <div class="card"><h3>環境</h3>
      <label class="fld"><span>風速（高度10 m）</span><output data-o="wind"></output><input type="range" min="0" max="15" step="0.5" data-k="wind"></label>
      <label class="fld"><span>風向き（吹いてくる方位）</span><select data-k="windDir" data-type="num"><option value="0">北</option><option value="45">北東</option><option value="90">東</option><option value="135">南東</option><option value="180">南</option><option value="225">南西</option><option value="270">西</option><option value="315">北西</option></select></label>
@@ -2056,9 +2056,10 @@ const WIND = {
 
 // ================= 機体の飛行モデル =================
 const TAUV = { C: 1.1, N: 0.55, S: 0.4, M: 0.4 };
-// 操作の反応：'direct' はスティックの変化を遅れなしで機体の姿勢・回転・推力に反映する（実機らしい“なまり”を消す）
+// 操作の反応：'direct' は遅れを数十ミリ秒まで縮めつつ、急な変化はなめらかにつなぐ（瞬間的に切り替えると制御できないため）
 const DIRECT = () => settings.response !== 'real';
-const lagK = (dt, tau) => (DIRECT() ? 1 : 1 - Math.exp(-dt / tau));
+const lagK = (dt, tau, dTau) => 1 - Math.exp(-dt / (DIRECT() ? Math.min(tau, dTau) : tau));
+const YAW_ACC = 7.5; // ヨーの角加速度の上限 [rad/s²]（急に回り出さない）
 const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _w = new THREE.Vector3(), _f = new THREE.Vector3();
 const _qa = new THREE.Quaternion(), _qb = new THREE.Quaternion(), _qc = new THREE.Quaternion(), _e = new THREE.Euler(0, 0, 0, 'YXZ');
 const COLQ = [], ROOFQ = [];
@@ -2159,7 +2160,7 @@ class Craft {
     const s = settings;
     const rp = actualRate(ctl.pitch, s.rcRate, s.rcMax, s.rcExpo), rr = actualRate(ctl.roll, s.rcRate, s.rcMax, s.rcExpo), ry = actualRate(ctl.yaw, Math.min(s.rcRate, s.yawMax) * 0.8, s.yawMax, 0.25);
     _b.set(-rp * DEG, -ry * DEG, -rr * DEG);
-    this.omega.lerp(_b, lagK(dt, this.sp.tauRate));
+    this.omega.lerp(_b, lagK(dt, this.sp.tauRate, 0.022));
     this.spin(dt);
     this.thrustCmd = this.manualThrust(ctl);
     this.psi = this.heading();
@@ -2168,7 +2169,7 @@ class Craft {
   stepAssisted(dt, ctl) {
     const sp = this.sp, m = this.mode, e = settings.camExpo;
     const p = expoStick(ctl.pitch, e), r = expoStick(ctl.roll, e), t = expoStick(ctl.thr, 0.1), y = expoStick(ctl.yaw, e * 0.7);
-    const V = sp.vh[m]; let yawT = y * sp.yaw[m] * DEG;
+    const V = sp.vh[m]; const yS = y * (0.45 + 0.55 * y * y); let yawT = yS * sp.yaw[m] * DEG; // 中央付近は細かく回せる
     const sn = Math.sin(this.psi), cs = Math.cos(this.psi);
     let vx = (p * sn + r * cs) * V, vz = (-p * cs + r * sn) * V;
     const L = Math.hypot(vx, vz); if (L > V) { vx *= V / L; vz *= V / L; }
@@ -2207,15 +2208,18 @@ class Craft {
     if (this.edge) { const ux = this.pos.x / R, uz = this.pos.z / R, comp = vx * ux + vz * uz; if (comp > 0) { vx -= ux * comp; vz -= uz * comp; } }
     this.vtY = vy;
     // ヨー
-    this.yawRate = DIRECT() ? yawT : damp(this.yawRate, yawT, 1 / sp.tauYaw, dt); this.psi = wrapPi(this.psi + this.yawRate * dt);
+    { const want = damp(this.yawRate, yawT, 1 / (DIRECT() ? Math.min(sp.tauYaw, 0.07) : sp.tauYaw), dt), lim = YAW_ACC * Math.max(0.35, 1 / Math.sqrt(sp.mass + 0.3)) * dt; this.yawRate += clamp(want - this.yawRate, -lim, lim); }
+    this.psi = wrapPi(this.psi + this.yawRate * dt);
     // 速度制御 → 必要な推力ベクトル
-    const direct = DIRECT(), tv = direct ? 0.12 : TAUV[m];
+    const direct = DIRECT(), tv = direct ? Math.max(0.24, TAUV[m] * 0.5) : TAUV[m];
     let ax = (vx - this.vel.x) / tv, az = (vz - this.vel.z) / tv;
-    const amode = G * Math.tan((direct ? Math.max(sp.tilt[m], Math.min(sp.tiltS + 4, 42)) : sp.tilt[m]) * DEG); let al = Math.hypot(ax, az); if (al > amode) { ax *= amode / al; az *= amode / al; }
+    const amode = G * Math.tan(sp.tilt[m] * DEG); let al = Math.hypot(ax, az); if (al > amode) { ax *= amode / al; az *= amode / al; }
     this.drag(_f);
     ax -= _f.x; az -= _f.z;
-    const amax = G * Math.tan((sp.tiltS + 4) * DEG); al = Math.hypot(ax, az); if (al > amax) { ax *= amax / al; az *= amax / al; }
-    let ay = clamp((vy - this.vel.y) / (direct ? 0.1 : 0.3), direct ? -9 : -7, direct ? 12 : 7) - _f.y;
+    const amax = G * Math.tan(Math.min(sp.tiltS + 4, sp.tilt[m] + 8) * DEG); // ブレーキ時も各モードの傾きに近い範囲で止める al = Math.hypot(ax, az); if (al > amax) { ax *= amax / al; az *= amax / al; }
+    // 目標加速度はなめらかに変える（スティックを急に倒しても機体がガクッと傾かない）
+    if (direct) { const k = 1 - Math.exp(-dt / 0.06); this.axF = (this.axF || 0) + (ax - (this.axF || 0)) * k; this.azF = (this.azF || 0) + (az - (this.azF || 0)) * k; ax = this.axF; az = this.azF; }
+    let ay = clamp((vy - this.vel.y) / (direct ? 0.18 : 0.3), -7, direct ? 9 : 7) - _f.y;
     let fy = Math.max(G + ay, 0.15 * G);
     const fmax = sp.twr * G; let fm = Math.hypot(ax, fy, az);
     if (fm > fmax) { const hmax = Math.sqrt(Math.max(0, fmax * fmax - fy * fy)); if (hmax <= 0) { fy = fmax; ax = az = 0; } else { const k = hmax / Math.hypot(ax, az); ax *= k; az *= k; } fm = fmax; }
@@ -2223,7 +2227,8 @@ class Craft {
     _qa.setFromUnitVectors(_Y, _b); _qb.setFromAxisAngle(_Y, -this.psi); _qc.multiplyQuaternions(_qa, _qb);
     // 乱流による小さな揺れ
     if (WIND.speed > 0.5) { const k = Math.min(1, WIND.speed / 12) * 0.02 / Math.sqrt(sp.mass + 0.2); const T = WIND.t; _e.set((vnoise(T * 3.1, 1) - 0.5) * k, 0, (vnoise(T * 2.7, 7) - 0.5) * k); _qa.setFromEuler(_e); _qc.multiply(_qa); }
-    this.q.slerp(_qc, lagK(dt, sp.tauAtt));
+    // 姿勢の変化には角速度の上限をかける（止めた瞬間に逆向きへガクッと傾くのを防ぐ）
+    { const ang = this.q.angleTo(_qc), step = Math.min(ang * lagK(dt, sp.tauAtt, 0.04), clamp(20 / sp.tauAtt, 70, 300) * DEG * dt); if (ang > 1e-7) this.q.rotateTowards(_qc, step); }
     this.thrustCmd = fm;
   }
   rth(dt) {
@@ -2262,7 +2267,7 @@ class Craft {
     return out.set(-(k * s + kl) * rx, -(k * 1.6 * s + kl) * ry, -(k * s + kl) * rz);
   }
   integrate(dt) {
-    this.thrust = DIRECT() && this.motors && !this.crashed ? this.thrustCmd : damp(this.thrust, this.thrustCmd, 1 / this.sp.tauMotor, dt);
+    this.thrust = damp(this.thrust, this.thrustCmd, 1 / (DIRECT() && this.motors && !this.crashed ? Math.min(this.sp.tauMotor, 0.03) : this.sp.tauMotor), dt);
     _a.set(0, 1, 0).applyQuaternion(this.q); this.drag(_f);
     this.acc.set(_a.x * this.thrust + _f.x, _a.y * this.thrust - G + _f.y, _a.z * this.thrust + _f.z);
     this.vel.addScaledVector(this.acc, dt); this.pos.addScaledVector(this.vel, dt);
@@ -2393,17 +2398,27 @@ function updateCamera(cam, dt) {
       _cq.setFromAxisAngle(_c2.set(1, 0, 0), settings.uptilt * DEG); cam.quaternion.copy(craft.q).multiply(_cq);
     } else {
       _ce.setFromQuaternion(craft.q, 'YXZ');
-      const roll = APP.profile === 'fpv' ? _ce.z : 0;
-      _ce.set(craft.gimbal * DEG, _ce.y, roll, 'YXZ'); cam.quaternion.setFromEuler(_ce);
+      // ジンバルは機首の向きになめらかについていく（DJIのフォローモード相当）。揺れや急な旋回を画面に伝えない
+      const fpvP = APP.profile === 'fpv', yawK = fpvP ? 18 : 7, rollK = 10;
+      if (VIEW.first || VIEW.gy === undefined) { VIEW.gy = _ce.y; VIEW.gp = craft.gimbal; VIEW.gr = fpvP ? _ce.z : 0; }
+      VIEW.gy += wrapPi(_ce.y - VIEW.gy) * (1 - Math.exp(-dt * yawK));
+      VIEW.gp += (craft.gimbal - VIEW.gp) * (1 - Math.exp(-dt * 14));
+      VIEW.gr += ((fpvP ? _ce.z : 0) - VIEW.gr) * (1 - Math.exp(-dt * rollK));
+      _ce.set(VIEW.gp * DEG, VIEW.gy, VIEW.gr, 'YXZ'); cam.quaternion.setFromEuler(_ce);
     }
     setFov(cam, fitFov(baseFov(), asp));
   } else if (VIEW.mode === 'chase') {
-    const hd = craft.heading(); VIEW.chaseHead = VIEW.first ? hd : VIEW.chaseHead + wrapPi(hd - VIEW.chaseHead) * (1 - Math.exp(-dt * 3));
+    // 機首の向き・位置・注視点をそれぞれなめらかに追う（急な左右移動や旋回でも画面が跳ねない）
+    const hd = craft.heading(), w = 3.2;
+    if (VIEW.first) { VIEW.chaseHead = hd; VIEW.chaseHV = 0; }
+    else { const err = wrapPi(hd - VIEW.chaseHead); VIEW.chaseHV += (err * w * w - 2 * w * VIEW.chaseHV) * dt; VIEW.chaseHead = wrapPi(VIEW.chaseHead + VIEW.chaseHV * dt); } // 臨界減衰ばね
     const R = size * 2.4 + 0.6, h = size * 0.55 + 0.22;
     _c1.set(craft.pos.x - Math.sin(VIEW.chaseHead) * R, craft.pos.y + h, craft.pos.z + Math.cos(VIEW.chaseHead) * R);
     const gh = TER.heightAt(_c1.x, _c1.z) + 0.3; if (_c1.y < gh) _c1.y = gh;
-    if (VIEW.first) VIEW.camPos.copy(_c1); else VIEW.camPos.lerp(_c1, 1 - Math.exp(-dt * 6));
-    cam.position.copy(VIEW.camPos); cam.lookAt(craft.pos.x, craft.pos.y + size * 0.15, craft.pos.z);
+    if (VIEW.first) VIEW.camPos.copy(_c1); else VIEW.camPos.lerp(_c1, 1 - Math.exp(-dt * 5));
+    _c2.set(craft.pos.x, craft.pos.y + size * 0.15, craft.pos.z);
+    if (VIEW.first || !VIEW.look) VIEW.look = _c2.clone(); else VIEW.look.lerp(_c2, 1 - Math.exp(-dt * 14));
+    cam.position.copy(VIEW.camPos); cam.lookAt(VIEW.look);
     setFov(cam, fitFov(62 + settings.fovAdd * 0.5, asp));
   } else {
     cam.position.set(PILOT.x, TER.heightAt(PILOT.x, PILOT.z) + PILOT.y, PILOT.z);
@@ -2989,7 +3004,12 @@ function frame(now) {
     const ctl = controls(settings.stickMode); handleCsc(dt); handleEasyStart(dt, ctl);
     const d = craft.sp;
     if (APP.profile === 'fpv' && craft.mode === 'M') settings.uptilt = clamp(settings.uptilt + IN.phys.dial * 30 * dt, -10, 50);
-    else craft.gimbal = clamp(craft.gimbal + IN.phys.dial * 60 * dt, d.gimbal[0], d.gimbal[1]);
+    else {
+      const dz = Math.abs(IN.phys.dial) < 0.08 ? 0 : (IN.phys.dial - Math.sign(IN.phys.dial) * 0.08) / 0.92;
+      VIEW.gRate = damp(VIEW.gRate || 0, dz * Math.abs(dz) * 55, 9, dt); // 2乗カーブ：少し回すとゆっくり、大きく回すと速く
+      craft.gimbal = clamp(craft.gimbal + VIEW.gRate * dt, d.gimbal[0], d.gimbal[1]);
+      if (craft.gimbal <= d.gimbal[0] || craft.gimbal >= d.gimbal[1]) VIEW.gRate = 0;
+    }
     const n = Math.max(1, Math.ceil(dt * 240)), h = dt / n;
     for (let i = 0; i < n; i++) { craft.step(h, ctl); raceCheck(); RACE.t += h; }
     if (!craft.landed && !$('#hint').hidden && craft.agl > 0.5) $('#hint').hidden = true;
