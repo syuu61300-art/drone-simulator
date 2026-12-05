@@ -522,9 +522,14 @@ kbd{font:600 .8125rem var(--num);background:rgba(255,255,255,.12);border-radius:
     <div class="card"><h3>機体の安全機能</h3>
      <label class="fld"><span>最大高度（C/N/S）</span><select data-k="maxAlt" data-type="num"><option value="30">30 m</option><option value="50">50 m</option><option value="120">120 m</option><option value="150">150 m</option><option value="500">500 m</option></select></label>
      <label class="chk"><input type="checkbox" data-k="sensing">障害物検知で自動ブレーキ（C/Nモード・対応機のみ）</label>
+     <p class="note">進む先の通り道に障害物があるときだけ減速します。障害物と障害物の間を通るときは、すき間があれば速度を落とさずにそのまま通れます。</p>
      <label class="chk"><input type="checkbox" data-k="battery">バッテリー消費を再現する</label>
      <label class="chk"><input type="checkbox" data-k="easyStart">スロットルを上げ続けてモーター始動（かんたん始動）</label>
      <label class="fld"><span>操作の EXP（カメラ機）</span><output data-o="camExpo"></output><input type="range" min="0" max="0.7" step="0.05" data-k="camExpo"></label>
+    </div>
+    <div class="card" style="border-color:rgba(255,122,26,.55)"><h3>チート</h3>
+     <label class="chk"><input type="checkbox" data-k="stopper"><span><b>ギリギリ停止ストッパー</b>（全機体・全モード）</span></label>
+     <p class="note">進む先の障害物を15m以上手前から必ず検知し、止まりきれない速さなら即座にプロペラを全力で逆回転させて急停止。障害物の数cm手前でピタッと止まり、そのまま押し付けても入りません。オンの間は通常の障害物検知の代わりにこちらが働きます。地面への着陸、屋上へのゆっくりした着陸はできます。</p>
     </div>
     <div class="card"><h3>FPV マニュアル（Mモード）</h3>
      <div class="fld"><span>スロットル</span><div class="seg" data-k="thrMode"><button data-v="hover">中央=ホバー</button><button data-v="bottom">下端=0</button></div></div>
@@ -624,7 +629,7 @@ const DEFAULTS = {
   wind: 3, windDir: 225, gust: true, tod: 'noon',
   maxAlt: 120, sensing: true, battery: true, camExpo: 0.25,
   thrMode: 'hover', rcRate: 170, rcMax: 650, rcExpo: 0.35, yawMax: 380, uptilt: 15,
-  quality: 'auto', uiScale: 1, easyStart: true, response: 'direct', fovAdd: 0, units: 'ms', losZoom: true, showSticks: true, volume: 0.5, pollBtns: true,
+  quality: 'auto', uiScale: 1, easyStart: true, response: 'direct', stopper: false, fovAdd: 0, units: 'ms', losZoom: true, showSticks: true, volume: 0.5, pollBtns: true,
 };
 const settings = Object.assign({}, DEFAULTS, store.get('settings', {}));
 const saveSettings = () => store.set('settings', settings);
@@ -2062,7 +2067,28 @@ const lagK = (dt, tau, dTau) => 1 - Math.exp(-dt / (DIRECT() ? Math.min(tau, dTa
 const YAW_ACC = 7.5; // ヨーの角加速度の上限 [rad/s²]（急に回り出さない）
 const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _w = new THREE.Vector3(), _f = new THREE.Vector3();
 const _qa = new THREE.Quaternion(), _qb = new THREE.Quaternion(), _qc = new THREE.Quaternion(), _e = new THREE.Euler(0, 0, 0, 'YXZ');
-const COLQ = [], ROOFQ = [];
+const COLQ = [], ROOFQ = [], STOPQ = [], _sn = new THREE.Vector3();
+// ---------- 障害物までの距離と、進路上の障害物（スフィアトレース） ----------
+// 点から一番近い障害物の表面までの距離（search 以内に何もなければ Infinity）
+function sceneDist(x, y, z, search, nOut) {
+  queryCols(x, z, search, STOPQ); let best = Infinity;
+  for (const c of STOPQ) { colTest(c, x, y, z, 0); const d = -RES.pen; if (d < best) { best = d; if (nOut) nOut.set(RES.nx, RES.ny, RES.nz); } }
+  return best;
+}
+// (x,y,z) から方向 (dx,dy,dz) に進んだとき、障害物との隙間が clear 未満になるまでの距離。range 以内になければ Infinity
+function pathHit(x, y, z, dx, dy, dz, range, clear) {
+  let t = 0; const S = 4 + clear;
+  for (let i = 0; i < 90 && t < range; i++) {
+    const d = sceneDist(x + dx * t, y + dy * t, z + dz * t, S);
+    if (d < clear) return t;
+    t += d === Infinity ? 4 : Math.max(0.04, d - clear);
+  }
+  return Infinity;
+}
+// チート：ギリギリ停止ストッパー
+const STOP_A = 40;      // 止めるときの減速度 [m/s²]（約4G。実機では不可能な全力の逆噴射）
+const STOP_GAP = 0.08;  // 機体の外周（プロペラ）と障害物のすき間 [m]
+const STOP_RANGE = 20;  // 最低でもこの距離から検知（15m以上手前で確実にとらえる）
 function expoStick(x, e) { return (1 - e) * x + e * x * x * x; }
 function actualRate(x, c, mx, e) { const ax = Math.abs(x); const ef = ax * (Math.pow(x, 5) * e + x * (1 - e)); return x * c + Math.max(0, mx - c) * ef; }
 
@@ -2144,7 +2170,10 @@ class Craft {
     else if (!this.motors) { this.thrustCmd = 0; this.spin(dt); }
     else if (this.mode === 'M') this.stepManual(dt, ctl);
     else this.stepAssisted(dt, ctl);
+    const stopOn = settings.stopper && this.motors && !this.crashed && !this.landed;
+    if (stopOn) this.stopperPre(dt); else { this.stopT = 0; this.stopHit = Infinity; }
     this.integrate(dt);
+    if (stopOn) this.stopperPost();
     this.ground();
     this.collide();
   }
@@ -2182,20 +2211,25 @@ class Craft {
       else if (a.type === 'rth') { const o = this.rth(dt); vx = o.vx; vz = o.vz; vy = o.vy; yawT = o.yaw; }
     }
     // 障害物検知
+    // 障害物検知（通常）：進む方向の“通り道”に障害物が本当にあるときだけ減速する。左右に障害物があっても、すき間を通れるなら速度はそのまま
     this.sensing = false;
-    if (sp.sense && settings.sensing && (m === 'C' || m === 'N')) {
+    if (sp.sense && settings.sensing && !settings.stopper && (m === 'C' || m === 'N')) {
       const spd = Math.hypot(vx, vz);
-      if (spd > 0.2) {
-        const aB = G * Math.tan(sp.tilt.N * DEG) * 0.8, range = 4 + (spd * spd) / (2 * aB) + spd * 0.5;
-        queryCols(this.pos.x, this.pos.z, range, COLQ);
-        for (const c of COLQ) {
-          colTest(c, this.pos.x, this.pos.y, this.pos.z, 0); const d = -RES.pen; if (d < 0 || d > range) continue;
-          const ox = -RES.nx, oz = -RES.nz, oh = Math.hypot(ox, oz); if (oh < 0.45) continue;
-          const ux = ox / oh, uz = oz / oh, comp = vx * ux + vz * uz; if (comp <= 0) continue;
-          const allow = Math.sqrt(2 * aB * Math.max(0, d - this.colR - 1.2));
-          if (comp > allow) { vx -= ux * (comp - allow); vz -= uz * (comp - allow); this.sensing = true; }
+      if (spd > 0.5) {
+        this.senseT = (this.senseT || 0) + dt;
+        if (this.senseT > 1 / 60 || this.senseHit === undefined) {
+          this.senseT = 0;
+          const aB = G * Math.tan(sp.tilt.N * DEG) * 0.85, range = 3 + (spd * spd) / (2 * aB) + spd * 0.3;
+          this.senseHit = pathHit(this.pos.x, this.pos.y, this.pos.z, vx / spd, 0, vz / spd, range, this.colR + 0.3);
+          this.senseA = aB;
         }
-      }
+        if (this.senseHit !== Infinity) {
+          // 機体が指令速度に追いつくまでの遅れ分（実速度×時定数）も見込んで、手前で確実に止める
+          const lagD = Math.hypot(this.vel.x, this.vel.z) * (DIRECT() ? Math.max(0.24, TAUV[m] * 0.5) : TAUV[m]);
+          const allow = Math.sqrt(2 * this.senseA * Math.max(0, this.senseHit - 0.9 - lagD));
+          if (spd > allow) { vx *= allow / spd; vz *= allow / spd; this.sensing = true; }
+        }
+      } else this.senseHit = undefined;
     }
     // 着陸保護・最大高度・範囲
     const sup = this.agl;
@@ -2294,6 +2328,51 @@ class Craft {
     else if (this.auto && this.auto.type !== 'stop') this.auto = null;
     for (const t of TARGETS) { const d = Math.hypot(this.pos.x - t.x, this.pos.z - t.z); if (d < t.r) bus.emit('msg', `${t.name}ターゲットに着陸！ 中心からの誤差 ${d.toFixed(2)} m`); }
     bus.emit('land');
+  }
+  // ---- チート：ギリギリ停止ストッパー ----
+  // 進路上の障害物を15m以上先から検知し、止まりきれない速度なら即座に全力で逆噴射して、障害物の直前で確実に止める
+  stopperPre(dt) {
+    const v = this.vel, s = v.length();
+    this.stopT = Math.max(0, (this.stopT || 0) - dt);
+    const braking = this.stopActive; this.stopActive = false;
+    // Mモード：止まったあとは自動で水平に戻してから操縦を返す（のけぞったまま落ちないように）
+    if (this.mode === 'M' && this.stopT > 0 && s < 0.8) { this.levelOut(dt * 3); this.omega.set(0, 0, 0); }
+    if (s < 0.25) { this.stopHit = Infinity; return; }
+    const range = Math.max(STOP_RANGE, (s * s) / (2 * STOP_A) + s * 0.2 + 4);
+    this.stopDir = (this.stopDir || V3()).set(v.x / s, v.y / s, v.z / s);
+    (this.stopP0 = this.stopP0 || V3()).copy(this.pos);
+    this.stopHit = pathHit(this.pos.x, this.pos.y, this.pos.z, this.stopDir.x, this.stopDir.y, this.stopDir.z, range, this.colR + STOP_GAP);
+    if (this.stopHit === Infinity) return;
+    const allow = Math.sqrt(2 * STOP_A * Math.max(0, this.stopHit - 0.01));
+    if (s > allow + 0.05) v.multiplyScalar(allow / s); // チート：この瞬間に止まりきれる速さまで落とす
+    if ((braking || s > allow + 0.05) && s > 0.8) {
+      if (this.stopT <= 0) bus.emit('stopper');
+      this.stopT = 0.45;
+      // 見た目：進行方向と逆へ大きくのけぞる（全力の逆噴射）
+      const hx = -v.x, hz = -v.z, hl = Math.hypot(hx, hz);
+      if (hl > 0.1) { _b.set(hx / hl * Math.sin(42 * DEG), Math.cos(42 * DEG), hz / hl * Math.sin(42 * DEG)); _qa.setFromUnitVectors(_Y, _b); _qb.setFromAxisAngle(_Y, -this.heading()); _qc.multiplyQuaternions(_qa, _qb); this.q.slerp(_qc, 1 - Math.exp(-dt / 0.03)); this.omega.set(0, 0, 0); }
+      this.thrustCmd = this.sp.twr * G;
+    }
+  }
+  stopperPost() {
+    const v = this.vel, p = this.pos, clear = this.colR + STOP_GAP;
+    // ① 進行方向：残りの距離で止まりきれる速度までに抑える（チートの減速）
+    if (this.stopHit !== Infinity && this.stopDir) {
+      const moved = _sn.subVectors(p, this.stopP0).dot(this.stopDir), along = v.dot(this.stopDir), left = this.stopHit - moved, allow = Math.sqrt(2 * STOP_A * Math.max(0, left - 0.01));
+      if (along > allow) { v.addScaledVector(this.stopDir, allow - along); this.stopActive = true; }
+    }
+    // ② すぐ近くの障害物：どの向きから近づいても、すき間 STOP_GAP より内側には入らない（屋上への着陸はゆっくりなら可）
+    queryCols(p.x, p.z, clear + 1.5, STOPQ);
+    for (const c of STOPQ) {
+      colTest(c, p.x, p.y, p.z, 0); const d = -RES.pen;
+      if (d > clear + 1.2) continue;
+      const nx = RES.nx, ny = RES.ny, nz = RES.nz, top = c.roof && ny > 0.7;
+      const toward = -(v.x * nx + v.y * ny + v.z * nz);
+      let allow = Math.sqrt(2 * STOP_A * Math.max(0, d - clear));
+      if (top) allow = Math.max(allow, 1.2);
+      if (toward > allow) { const k = toward - allow; v.x += nx * k; v.y += ny * k; v.z += nz * k; }
+      if (!top && d < clear) { const k = clear - d; p.x += nx * k; p.y += ny * k; p.z += nz * k; }
+    }
   }
   collide() {
     const sp = this.sp, p = this.pos, r = this.colR;
@@ -2447,7 +2526,8 @@ function updateModel(dt) {
   M.root.position.copy(cr.pos); M.root.quaternion.copy(cr.q); M.root.updateMatrixWorld(true);
   const tr = cr.motors ? clamp(cr.thrust / G, 0.2, 2.5) : 0;
   const w = cr.spool * (40 + 75 * Math.sqrt(tr));
-  for (const p of M.props) { p.spin.rotation.y += p.dir * w * dt; p.disc.material.opacity = clamp((w - 30) / 160, 0, 0.3); p.bladeMat.opacity = clamp(1.25 - w / 100, 0.22, 1); }
+  const rev = cr.stopT > 0 ? -1.6 : 1; // ストッパー作動中は全力で逆回転
+  for (const p of M.props) { p.spin.rotation.y += p.dir * w * rev * dt; p.disc.material.opacity = clamp((w - 30) / 160, 0, 0.3); p.bladeMat.opacity = clamp(1.25 - w / 100, 0.22, 1); }
   // ジンバル
   if (M.fpvMount && APP.profile === 'fpv' && cr.mode === 'M') M.gimbal.quaternion.setFromAxisAngle(_c2.set(1, 0, 0), settings.uptilt * DEG);
   else {
@@ -2593,7 +2673,7 @@ function updateHud(dt, cam) {
     else if (!cr.motors) st = cr.landed ? 'モーター停止（CSC / E で始動）' : 'モーター停止';
     else if (cr.auto) st = { takeoff: '自動離陸中', land: '自動着陸中', brake: '一時停止', stop: '着陸完了', rth: { climb: 'RTH：上昇中', turn: 'RTH：旋回中', cruise: 'RTH：帰還中', descend: 'RTH：着陸中' }[cr.auto.phase] }[cr.auto.type];
     else if (cr.landed) st = '離陸準備完了';
-    else st = cr.mode === 'M' ? '飛行中（マニュアル）' : cr.sensing ? '障害物を検知：減速中' : cr.altCap ? `最大高度 ${settings.maxAlt} m` : cr.edge ? '飛行範囲の端です' : '飛行中（GPS）';
+    else st = cr.mode === 'M' ? '飛行中（マニュアル）' : cr.stopT > 0 ? 'ストッパー作動：全力で停止' : cr.sensing ? '障害物を検知：減速中' : cr.altCap ? `最大高度 ${settings.maxAlt} m` : cr.edge ? '飛行範囲の端です' : '飛行中（GPS）';
     $('#hStatus').textContent = st;
     $('#btnTOt').textContent = cr.landed && !cr.motors ? '離陸' : cr.landed ? '離陸' : '着陸';
     $('#btnRTH').classList.toggle('on', !!(cr.auto && cr.auto.type === 'rth'));
@@ -2809,6 +2889,7 @@ bus.on('act', (a, arg) => {
   }
 });
 bus.on('msg', (t, k) => toast(t, k));
+bus.on('stopper', () => { const now = performance.now(); if (now - (APP.stopMsgT || 0) > 1800) { APP.stopMsgT = now; toast('ギリギリ停止ストッパー作動', 'w'); AUD.beep(1320, 0.06); } });
 bus.on('mode', (m) => { modeFlash(m); AUD.beep(m === 'M' ? 520 : m === 'S' ? 990 : 780, 0.06); });
 bus.on('crash', (why) => {
   $('#crashWhy').textContent = why; $('#crashHow').innerHTML = APP.touch ? '左上の［リセット］で再開' : '<kbd>R</kbd> キー / RTHボタン / リセットで再開';
@@ -3137,7 +3218,7 @@ async function init() {
   if (!new URLSearchParams(location.search).has('nostart')) openStart('choose');
   else { APP.input = store.get('input', null) || (APP.touch ? 'phone' : 'pc'); renderMenu(); }
   requestAnimationFrame((t) => { last = t; frame(t); });
-  window.__simReady = true; window.__sim = { get renderer() { return renderer; }, APP, maps, craft, settings, IN, rc, VIEW, RACE, W, toast, WIND, stepN: (n, dt, ctl) => { ctl = Object.assign({ thr: 0, yaw: 0, pitch: 0, roll: 0 }, ctl || {}); for (let i = 0; i < n; i++) { WIND.update(dt); craft.step(dt, ctl); raceCheck(); RACE.t += dt; } } };
+  window.__simReady = true; window.__sim = { get renderer() { return renderer; }, APP, maps, COL, GATE_DEFS, DRONE, loadDroneId: (id, prof) => { settings.profile = prof || settings.profile; settings.droneId = id; loadDrone(); }, sceneDist, craft, settings, IN, rc, VIEW, RACE, W, toast, WIND, stepN: (n, dt, ctl) => { ctl = Object.assign({ thr: 0, yaw: 0, pitch: 0, roll: 0 }, ctl || {}); for (let i = 0; i < n; i++) { WIND.update(dt); craft.step(dt, ctl); raceCheck(); RACE.t += dt; } } };
   try {
     const cl = window.claude;
     if (cl && cl.use) { const dl = await cl.use('downloads'); if (dl) { $('#dlRow').hidden = false; APP.canDl = true; if (APP.startView === 'n3') n3Note(); $('#bDl').onclick = async () => { try { const r = await fetch('soraren-local.html'); const txt = await r.text(); await dl.save({ filename: 'soraren-drone-sim.html', data: new Blob([txt], { type: 'text/html' }) }); } catch (e) { if (e && e.code === 'declined') return; toast('ダウンロードできませんでした：' + ((e && e.message) || e), 'e'); } }; } }
